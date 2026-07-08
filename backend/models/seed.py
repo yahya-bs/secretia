@@ -40,8 +40,8 @@ def seed():
             doctor_name        = "Dr. Sophie Martin",
             specialty          = "Médecine générale",
             address            = "12 rue de la Paix, 75001 Paris",
-            phone              = "+33600000001",   # ← replace with your real number 1
-            vapi_phone_number  = "",               # ← fill after buying Vapi number
+            phone              = "+33700000001",   # ← replace with your real number 1
+            vapi_phone_number  = "464f2b34-9b15-4ffa-a926-2e5508a5ff19",               # ← fill after buying Vapi number
             schedule           = {
                 "0": {"open": [8, 0],  "close": [19, 0]},
                 "1": {"open": [8, 0],  "close": [19, 0]},
@@ -54,6 +54,7 @@ def seed():
             sector             = "Secteur 1",
             teleconsult        = True,
             carte_vitale       = True,
+            timezone           = "Europe/Paris",
         )
         db.add(cab1)
         print("✓ Cabinet 1: Cabinet du Dr. Martin (cab_001)")
@@ -69,7 +70,7 @@ def seed():
             specialty          = "Chirurgie dentaire",
             address            = "8 avenue Victor Hugo, 75016 Paris",
             phone              = "+33600000002",   # ← replace with your real number 2
-            vapi_phone_number  = "",
+            vapi_phone_number  = "efd1c93f-48b8-442d-ac0b-f2d79a695a7a",
             schedule           = {
                 "0": {"open": [9, 0],  "close": [18, 0]},
                 "1": {"open": [9, 0],  "close": [18, 0]},
@@ -82,6 +83,7 @@ def seed():
             sector             = "Secteur 2",
             teleconsult        = False,
             carte_vitale       = True,
+            timezone           = "Europe/Paris",
         )
         db.add(cab2)
         print("✓ Cabinet 2: Cabinet Dentaire Dubois (cab_002)")

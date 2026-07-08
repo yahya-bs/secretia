@@ -25,9 +25,22 @@ from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-PARIS_TZ = pytz.timezone("Europe/Paris")
-
 logger = logging.getLogger(__name__)
+
+
+def _get_cabinet_tz(cabinet_id: str):
+    """Return a pytz timezone for the cabinet, falling back to Europe/Paris."""
+    try:
+        from models.database import SessionFactory, Cabinet
+        db = SessionFactory()
+        try:
+            cab = db.query(Cabinet).filter_by(id=cabinet_id).first()
+            tz_str = (cab.timezone if cab and cab.timezone else None) or "Europe/Paris"
+            return pytz.timezone(tz_str)
+        finally:
+            db.close()
+    except Exception:
+        return pytz.timezone("Europe/Paris")
 
 # Google Calendar API scope — read/write events
 SCOPES = ["https://www.googleapis.com/auth/calendar"]
@@ -252,14 +265,15 @@ class GoogleCalendarService:
             calendar_id = self.get_calendar_id(cabinet_id)
             duration    = CONSULTATION_DURATIONS.get(consultation_type, 20)
             schedule    = self._normalize_schedule(cabinet_schedule or self._default_schedule())
+            cab_tz      = _get_cabinet_tz(cabinet_id)
 
             # Determine search start
-            start_dt = self._parse_date_preference(date_preference)
+            start_dt = self._parse_date_preference(date_preference, tz=cab_tz)
             end_dt   = start_dt + timedelta(days=14)  # Search up to 2 weeks ahead
 
             # Fetch busy periods from Google Calendar
             busy_periods = self._get_busy_periods(
-                service, calendar_id, start_dt, end_dt
+                service, calendar_id, start_dt, end_dt, cab_tz
             )
 
             # Find free slots
@@ -327,21 +341,22 @@ class GoogleCalendarService:
             return self._mock_slots(date_preference)
 
     def _get_busy_periods(
-        self, service, calendar_id: str, start: datetime, end: datetime
+        self, service, calendar_id: str, start: datetime, end: datetime, tz=None
     ) -> list[tuple]:
         """
         Use Google Calendar's freebusy API to get all busy periods.
-        Returns list of naive (start_dt, end_dt) tuples in Paris local time,
+        Returns list of naive (start_dt, end_dt) tuples in the cabinet's local time,
         matching the naive local datetimes used throughout slot-finding.
 
         IMPORTANT: `start`/`end` arrive as naive datetimes representing
-        Paris local time. We must localize them to Europe/Paris before
-        sending to Google (otherwise Google interprets a bare "Z" suffix
-        as UTC, silently shifting the whole window by the UTC offset —
-        this previously caused real free afternoon slots to look busy).
+        cabinet local time. We must localize them before sending to Google
+        (otherwise Google interprets a bare "Z" suffix as UTC, silently
+        shifting the whole window by the UTC offset — this previously caused
+        real free afternoon slots to look busy).
         """
-        start_paris = PARIS_TZ.localize(start) if start.tzinfo is None else start
-        end_paris   = PARIS_TZ.localize(end)   if end.tzinfo   is None else end
+        tz = tz or pytz.timezone("Europe/Paris")
+        start_paris = tz.localize(start) if start.tzinfo is None else start
+        end_paris   = tz.localize(end)   if end.tzinfo   is None else end
 
         body = {
             "timeMin": start_paris.isoformat(),
@@ -359,8 +374,8 @@ class GoogleCalendarService:
             # local datetimes used by the slot-finding loop.
             p_start_utc = datetime.fromisoformat(period["start"].replace("Z", "+00:00"))
             p_end_utc   = datetime.fromisoformat(period["end"].replace("Z", "+00:00"))
-            p_start = p_start_utc.astimezone(PARIS_TZ).replace(tzinfo=None)
-            p_end   = p_end_utc.astimezone(PARIS_TZ).replace(tzinfo=None)
+            p_start = p_start_utc.astimezone(tz).replace(tzinfo=None)
+            p_end   = p_end_utc.astimezone(tz).replace(tzinfo=None)
             periods.append((p_start, p_end))
 
         return periods
@@ -395,6 +410,7 @@ class GoogleCalendarService:
             service     = self.get_service(cabinet_id)
             calendar_id = self.get_calendar_id(cabinet_id)
             duration    = CONSULTATION_DURATIONS.get(consultation_type, 20)
+            cab_tz      = _get_cabinet_tz(cabinet_id)
 
             start_dt = self._parse_datetime_str(datetime_str)
             if start_dt is None:
@@ -416,11 +432,11 @@ class GoogleCalendarService:
                 ),
                 "start": {
                     "dateTime": start_dt.isoformat(),
-                    "timeZone": "Europe/Paris",
+                    "timeZone": cab_tz.zone,
                 },
                 "end": {
                     "dateTime": end_dt.isoformat(),
-                    "timeZone": "Europe/Paris",
+                    "timeZone": cab_tz.zone,
                 },
                 "colorId": "5",  # Banana yellow — easily identifiable
                 "reminders": {
@@ -545,7 +561,7 @@ class GoogleCalendarService:
             6: None,                                   # Sunday — closed
         }
 
-    def _parse_date_preference(self, pref: str) -> datetime:
+    def _parse_date_preference(self, pref: str, tz=None) -> datetime:
         """
         Parse French date hints into a search start datetime.
 
@@ -556,7 +572,11 @@ class GoogleCalendarService:
         "demain après-midi" return "demain 8h00", ignoring "après-midi"
         entirely).
         """
-        now  = datetime.now().replace(second=0, microsecond=0)
+        if tz is not None:
+            now = datetime.now(tz).replace(tzinfo=None)
+        else:
+            now = datetime.now()
+        now  = now.replace(second=0, microsecond=0)
         pref = (pref or "").lower()
 
         # ── Step 1: determine the target DAY ──────────────────────────

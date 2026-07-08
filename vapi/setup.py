@@ -1,84 +1,110 @@
 #!/usr/bin/env python3
 """
 SecretIA — Vapi Setup Script
-Run this once to create your assistant and get the assistant ID.
+Run this once to create/update your assistant.
 
 Usage:
   python vapi/setup.py
-
-Requirements:
-  pip install httpx python-dotenv
 """
 
 import json
 import os
 import sys
+import pytz
 from datetime import datetime
 from pathlib import Path
-
+try:
+    from zoneinfo import ZoneInfo
+except Exception:
+    from pytz import timezone as ZoneInfo
 import httpx
 from dotenv import load_dotenv
 
 load_dotenv()
 
-VAPI_API_KEY = os.getenv("VAPI_API_KEY")
-BACKEND_URL  = os.getenv("BACKEND_URL", "https://your-backend.com")
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "change-me")
-
-VAPI_BASE = "https://api.vapi.ai"
+VAPI_API_KEY    = os.getenv("VAPI_API_KEY")
+BACKEND_URL     = os.getenv("BACKEND_URL", "https://your-backend.com")
+WEBHOOK_SECRET  = os.getenv("WEBHOOK_SECRET", "change-me")
+VAPI_BASE       = "https://api.vapi.ai"
 
 HEADERS = {
     "Authorization": f"Bearer {VAPI_API_KEY}",
     "Content-Type": "application/json",
 }
 
-# ── Load assistant config ─────────────────────────────────────────────────────
+
+def _get_cabinet_tz_str(cabinet_id: str = "cab_001") -> str:
+    """Read the cabinet's timezone from the DB; fall back to Europe/Paris."""
+    try:
+        backend_path = str(Path(__file__).parent.parent / "backend")
+        if backend_path not in sys.path:
+            sys.path.insert(0, backend_path)
+        from models.database import SessionFactory, Cabinet
+        db = SessionFactory()
+        try:
+            cab = db.query(Cabinet).filter_by(id=cabinet_id).first()
+            return (cab.timezone if cab and cab.timezone else None) or "Europe/Paris"
+        finally:
+            db.close()
+    except Exception:
+        return "Europe/Paris"
+
 
 def load_config() -> dict:
     config_path = Path(__file__).parent / "assistant_config.json"
-    with open(config_path) as f:
+
+    # CRITICAL: explicit UTF-8 encoding to prevent Windows from
+    # mangling French accented characters (e.g. e-acute becomes garbage)
+    # which corrupts the system prompt — previously caused wrong year
+    # output and garbled French instructions.
+    with open(config_path, encoding="utf-8") as f:
         raw = f.read()
 
-    # Real current date, injected fresh every time this script runs.
-    # Without this, the AI has no reliable anchor for "today" and can
-    # default to a wrong year when generating datetime strings for
-    # book_appointment (observed: booking "demain" using 2025 instead
-    # of the actual current year 2026 — the appointment was created
-    # successfully in Google Calendar, just 365 days in the past).
-    today = datetime.now()
+    # Real current date in the cabinet's timezone — injected fresh every run.
+    # Derived from Cabinet.timezone so the date is correct regardless of
+    # whether the developer's machine or VPN is set to another timezone.
+    import pytz
+    now = datetime.now(pytz.timezone(_get_cabinet_tz_str()))
     jours_fr = ["lundi","mardi","mercredi","jeudi","vendredi","samedi","dimanche"]
-    mois_fr  = ["","janvier","février","mars","avril","mai","juin",
-                "juillet","août","septembre","octobre","novembre","décembre"]
+    mois_fr  = ["","janvier","fevrier","mars","avril","mai","juin",
+                "juillet","aout","septembre","octobre","novembre","decembre"]
     current_date_str = (
-        f"{jours_fr[today.weekday()]} {today.day} {mois_fr[today.month]} {today.year}"
+        f"{jours_fr[now.weekday()]} {now.day} {mois_fr[now.month]} {now.year}"
     )
 
-    # Demo cabinet defaults — in production, these come from the database per client
     raw = raw.replace("{{current_date}}", current_date_str)
-    raw = raw.replace("{{current_year}}", str(today.year))
+    raw = raw.replace("{{current_year}}", str(now.year))
     raw = raw.replace("{{cabinet_name}}", "Cabinet du Dr. Martin")
     raw = raw.replace("{{doctor_name}}", "Docteur Martin")
     raw = raw.replace("{{cabinet_address}}", "12 rue de la Paix, 75001 Paris")
-    raw = raw.replace("{{cabinet_sector}}", "Secteur 1 (pas de dépassement)")
-    raw = raw.replace("{{cabinet_specialty}}", "Médecine générale")
+    raw = raw.replace("{{cabinet_sector}}", "Secteur 1 (pas de depassement)")
+    raw = raw.replace("{{cabinet_specialty}}", "Medecine generale")
     raw = raw.replace("{{carte_vitale}}", "oui")
     raw = raw.replace("{{teleconsultation}}", "oui, sur demande")
     raw = raw.replace("{{YOUR_BACKEND_URL}}", BACKEND_URL)
     raw = raw.replace("{{WEBHOOK_SECRET}}", WEBHOOK_SECRET)
     raw = raw.replace(
         "{{availability_schedule}}",
-        "Lundi–Vendredi 8h00–19h00, Samedi 9h00–13h00. Fermé dimanche et jours fériés."
+        "Lundi-Vendredi 8h00-19h00, Samedi 9h00-13h00. Ferme dimanche et jours feries."
     )
-    return json.loads(raw)
 
+    config = json.loads(raw)
 
-# ── Create assistant ──────────────────────────────────────────────────────────
+    # Verify no encoding corruption slipped through
+    prompt = config["model"]["systemPrompt"]
+    corruption_markers = ["\u00c3\u00a9", "\u00e2\u0080\u0094"]
+    if any(marker in prompt for marker in corruption_markers):
+            print("WARNING: Encoding corruption detected in system prompt!")
+            print("Make sure assistant_config.json is saved as UTF-8 in your editor.")
+            sys.exit(1)
+    return config
+
 
 def create_or_update_assistant(config: dict) -> str:
     existing_id = os.getenv("VAPI_ASSISTANT_ID", "")
 
     if existing_id:
-        print(f"→ Mise à jour de l'assistant existant: {existing_id}...")
+        print(f"-> Mise a jour de l'assistant existant: {existing_id}...")
         resp = httpx.patch(
             f"{VAPI_BASE}/assistant/{existing_id}",
             headers=HEADERS,
@@ -86,16 +112,16 @@ def create_or_update_assistant(config: dict) -> str:
             timeout=30,
         )
         if resp.status_code in (200, 201):
-            print(f"✓ Assistant mis à jour: {existing_id}")
+            print(f"OK Assistant mis a jour: {existing_id}")
             return existing_id
         else:
-            print(f"  ⚠ Échec de la mise à jour ({resp.status_code}), création d'un nouveau...")
+            print(f"  Echec de la mise a jour ({resp.status_code}), creation d'un nouveau...")
 
     return create_assistant(config)
 
 
 def create_assistant(config: dict) -> str:
-    print("→ Création de l'assistant SecretIA sur Vapi...")
+    print("-> Creation de l'assistant SecretIA sur Vapi...")
     resp = httpx.post(
         f"{VAPI_BASE}/assistant",
         headers=HEADERS,
@@ -103,60 +129,22 @@ def create_assistant(config: dict) -> str:
         timeout=30,
     )
     if resp.status_code not in (200, 201):
-        print(f"✗ Erreur Vapi: {resp.status_code}")
+        print(f"Erreur Vapi: {resp.status_code}")
         print(resp.text)
         sys.exit(1)
 
     data = resp.json()
     assistant_id = data["id"]
-    print(f"✓ Assistant créé: {assistant_id}")
+    print(f"OK Assistant cree: {assistant_id}")
     return assistant_id
 
-
-# ── List phone numbers ────────────────────────────────────────────────────────
-
-def list_phone_numbers() -> list:
-    resp = httpx.get(f"{VAPI_BASE}/phone-number", headers=HEADERS, timeout=15)
-    if resp.status_code == 200:
-        return resp.json()
-    return []
-
-
-# ── Buy a French phone number ─────────────────────────────────────────────────
-
-def buy_french_number(assistant_id: str) -> dict:
-    print("→ Achat d'un numéro de téléphone français...")
-    resp = httpx.post(
-        f"{VAPI_BASE}/phone-number/buy",
-        headers=HEADERS,
-        json={
-            "provider": "twilio",
-            "countryCode": "FR",
-            "numberType": "local",
-            "assistantId": assistant_id,
-            "name": "SecretIA — Numéro Principal",
-        },
-        timeout=30,
-    )
-    if resp.status_code not in (200, 201):
-        print(f"  ⚠ Impossible d'acheter un numéro via l'API Vapi.")
-        print(f"  → Achetez un numéro français manuellement dans le dashboard Vapi")
-        print(f"     et associez-le à l'assistant ID: {assistant_id}")
-        return {}
-
-    data = resp.json()
-    print(f"✓ Numéro provisonné: {data.get('number', 'N/A')}")
-    return data
-
-
-# ── Save IDs to .env ──────────────────────────────────────────────────────────
 
 def save_to_env(assistant_id: str, phone_number_id: str = ""):
     env_path = Path(__file__).parent.parent / ".env"
     lines = []
 
     if env_path.exists():
-        with open(env_path) as f:
+        with open(env_path, encoding="utf-8") as f:
             lines = f.readlines()
 
     def update_or_append(key: str, value: str):
@@ -170,45 +158,45 @@ def save_to_env(assistant_id: str, phone_number_id: str = ""):
     if phone_number_id:
         update_or_append("VAPI_PHONE_NUMBER_ID", phone_number_id)
 
-    with open(env_path, "w") as f:
+    with open(env_path, "w", encoding="utf-8") as f:
         f.writelines(lines)
 
-    print(f"✓ IDs sauvegardés dans .env")
+    print("OK IDs sauvegardes dans .env")
 
-
-# ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
-    print("\n══════════════════════════════════════")
-    print("  SecretIA — Configuration Vapi")
-    print("══════════════════════════════════════\n")
+    print("\n======================================")
+    print("  SecretIA - Configuration Vapi")
+    print("======================================\n")
 
     if not VAPI_API_KEY or VAPI_API_KEY == "your_vapi_api_key_here":
-        print("✗ VAPI_API_KEY manquant dans .env")
-        print("  → Créez un compte sur https://vapi.ai et copiez votre clé API")
+        print("ERREUR: VAPI_API_KEY manquant dans .env")
         sys.exit(1)
 
     config = load_config()
+
+    now = datetime.now(pytz.timezone(_get_cabinet_tz_str()))
+    print(f"  Date injectee ({now.tzname()}): {now.strftime('%d/%m/%Y %H:%M')}")
+
     assistant_id = create_or_update_assistant(config)
 
-    print("\n→ Vérification des numéros existants...")
-    numbers = list_phone_numbers()
-    if numbers:
-        print(f"  Numéros existants: {[n.get('number') for n in numbers]}")
-        phone_number_id = numbers[0].get("id", "")
-    else:
-        phone_data = buy_french_number(assistant_id)
-        phone_number_id = phone_data.get("id", "")
+    print("\n-> Verification des numeros existants...")
+    numbers = []
+    try:
+        resp = httpx.get(f"{VAPI_BASE}/phone-number", headers=HEADERS, timeout=15)
+        if resp.status_code == 200:
+            numbers = resp.json()
+            print(f"  Numeros: {[n.get('number') for n in numbers]}")
+    except Exception:
+        pass
 
+    phone_number_id = numbers[0].get("id", "") if numbers else ""
     save_to_env(assistant_id, phone_number_id)
 
-    print("\n══════════════════════════════════════")
-    print("  ✓ Setup terminé !")
-    print("══════════════════════════════════════")
+    print("\n======================================")
+    print("  OK Setup termine!")
+    print("======================================")
     print(f"\n  Assistant ID : {assistant_id}")
-    print(f"  Phone ID     : {phone_number_id or 'À configurer manuellement'}")
-    print(f"\n  Prochaine étape : démarrer le backend")
-    print(f"  → cd backend && uvicorn main:app --reload")
     print()
 
 

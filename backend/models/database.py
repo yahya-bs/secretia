@@ -37,6 +37,7 @@ class Cabinet(Base):
     sector              = Column(String, default="Secteur 1")
     teleconsult         = Column(Boolean, default=False)
     carte_vitale        = Column(Boolean, default=True)
+    timezone            = Column(String, default="Europe/Paris")
     active              = Column(Boolean, default=True)
     created_at          = Column(DateTime, default=datetime.utcnow)
 
